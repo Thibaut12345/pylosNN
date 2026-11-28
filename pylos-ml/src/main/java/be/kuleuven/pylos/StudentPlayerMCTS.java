@@ -100,15 +100,16 @@ public class StudentPlayerMCTS extends PylosPlayer {
             // 1. Selection
             Node leaf = select(root);
             // 2. Expansion + 3. Evaluation
+            PylosPlayerColor perspective = simulator.getColor();
             double value;
             if (simulator.getState() == PylosGameState.COMPLETED) {
-                value = terminalValue(PLAYER_COLOR);
+                value = terminalValue(perspective);
             } else {
                 expand(leaf, board);
-                value = valueFunction.evaluate(board, PLAYER_COLOR);
+                value = valueFunction.evaluate(board, perspective);
             }
             // 4. Backpropagation
-            backPropagate(leaf, value, PLAYER_COLOR);
+            backPropagate(leaf, value, perspective);
 
             if (System.nanoTime() - deadline >= 0) {
                 break;
@@ -357,9 +358,52 @@ public class StudentPlayerMCTS extends PylosPlayer {
         return visitData;
     }
 
+    private static final int[] LEVEL_START = {0, 16, 25, 29};
+
+    private static int locationIndex(PylosLocation location) {
+        return LEVEL_START[location.Z] + location.X * (4 - location.Z) + location.Y;
+    }
+
+    /**
+     * Both colors use the same location order (z, x, y). Adds use 0–29, first
+     * removals 30–59, second removals 60–89, and pass uses 90. Upgrades use
+     * 91–246, ordered by source then destination, excluding supporting spheres.
+     */
     private static int mapActionToActionId(Action action) {
-        // TODO: Map every possible action to a dense index
-        return 0;
+        return switch (action.type) {
+            case ADD -> locationIndex(action.toLocation);
+            case REMOVE_FIRST -> 30 + locationIndex(action.fromLocation);
+            case REMOVE_SECOND -> 60 + locationIndex(action.fromLocation);
+            case PASS -> 90;
+            case UPGRADE -> UpgradeIds.get(action.fromLocation, action.toLocation);
+        };
+    }
+
+    private static final class UpgradeIds {
+        private static final int[][] IDS = new int[30][30];
+        static final int OUTPUT_SIZE;
+
+        static {
+            PylosLocation[] locations = new PylosBoard().getLocations();
+            int nextId = 91;
+            for (PylosLocation from : locations) {
+                for (PylosLocation to : locations) {
+                    int rise = to.Z - from.Z;
+                    if (rise <= 0) continue;
+                    // A destination needs every sphere in its supporting pyramid.
+                    boolean supportsTarget = from.X >= to.X && from.X <= to.X + rise
+                            && from.Y >= to.Y && from.Y <= to.Y + rise;
+                    if (!supportsTarget) IDS[locationIndex(from)][locationIndex(to)] = nextId++;
+                }
+            }
+            OUTPUT_SIZE = nextId;
+        }
+
+        static int get(PylosLocation from, PylosLocation to) {
+            int id = IDS[locationIndex(from)][locationIndex(to)];
+            if (id == 0) throw new IllegalArgumentException("Invalid upgrade from " + from + " to " + to);
+            return id;
+        }
     }
 
     public static final class ValueNetwork implements ValueFunction {
@@ -370,31 +414,70 @@ public class StudentPlayerMCTS extends PylosPlayer {
         public static final int QA = 255;
         public static final int QB = 64;
 
-        public static final Path WEIGHTS_PATH = Path.of("value/quantised.bin");
-//        public static final NetworkWeights WEIGHTS = NetworkWeights.loadAtClassInit(WEIGHTS_PATH, INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE);
+        public static final Path WEIGHTS_PATH = Path.of("pylos-ml/src/main/training/checkpoints/value-60-32-50/quantised.bin");
+
+        private final NetworkWeights weights;
+
+        public ValueNetwork() {
+            this(WEIGHTS_PATH);
+        }
+
+        public ValueNetwork(Path path) {
+            weights = NetworkWeights.loadUnchecked(path, INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE);
+        }
 
         @Override
         public double evaluate(PylosBoard board, PylosPlayerColor perspective) {
-            // TODO: implement value network inference
-            return 0;
+            int[] hidden = weights.hiddenActivations(board, perspective, QA);
+            return Math.tanh(weights.output(hidden, 0) / (double) (QA * QB));
         }
     }
 
     public static final class PolicyNetwork implements PolicyFunction {
         public static final int INPUT_SIZE = 60;
         public static final int HIDDEN_SIZE = 32;
-        public static final int OUTPUT_SIZE = -1; // TODO: set to output size of policy network
+        public static final int OUTPUT_SIZE = UpgradeIds.OUTPUT_SIZE;
 
         public static final int QA = 255;
         public static final int QB = 64;
 
-        public static final Path WEIGHTS_PATH = Path.of("policy/quantised.bin");
-//        public static final NetworkWeights WEIGHTS = NetworkWeights.loadAtClassInit(WEIGHTS_PATH, INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE);
+        public static final Path WEIGHTS_PATH = Path.of("pylos-ml/src/main/training/checkpoints/policy-60-32-5/quantised.bin");
+
+        private final NetworkWeights weights;
+
+        public PolicyNetwork() {
+            this(WEIGHTS_PATH);
+        }
+
+        public PolicyNetwork(Path path) {
+            weights = NetworkWeights.loadUnchecked(path, INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE);
+        }
 
         @Override
         public double[] priors(PylosBoard board, PylosPlayerColor toMove, List<Action> actions) {
-            // TODO: implement policy network inference
-            return new double[0];
+            double[] probabilities = new double[actions.size()];
+            if (actions.isEmpty()) return probabilities;
+
+            int[] hidden = weights.hiddenActivations(board, toMove, QA);
+            double maxLogit = Double.NEGATIVE_INFINITY;
+            int index = 0;
+            for (Action action : actions) {
+                int actionId = mapActionToActionId(action);
+                double logit = weights.output(hidden, actionId) / (double) (QA * QB);
+                probabilities[index++] = logit;
+                maxLogit = Math.max(maxLogit, logit);
+            }
+
+            // Normalize over the supplied legal actions only.
+            double total = 0.0;
+            for (int i = 0; i < probabilities.length; i++) {
+                probabilities[i] = Math.exp(probabilities[i] - maxLogit);
+                total += probabilities[i];
+            }
+            for (int i = 0; i < probabilities.length; i++) {
+                probabilities[i] /= total;
+            }
+            return probabilities;
         }
     }
 
@@ -411,7 +494,40 @@ public class StudentPlayerMCTS extends PylosPlayer {
             l1Bias = parameters[3];
         }
 
-        private static NetworkWeights loadAtClassInit(Path path, int inputSize, int hiddenSize, int outputSize) {
+        private int[] hiddenActivations(PylosBoard board, PylosPlayerColor perspective, int scale) {
+            int[] hidden = new int[l0Bias.length];
+            for (int i = 0; i < hidden.length; i++) {
+                hidden[i] = l0Bias[i];
+            }
+
+            // Board locations follow the training encoder's z, x, y order.
+            PylosLocation[] locations = board.getLocations();
+            for (int i = 0; i < locations.length; i++) {
+                PylosSphere sphere = locations[i].getSphere();
+                if (sphere == null) continue;
+                int feature = sphere.PLAYER_COLOR == perspective ? i : i + locations.length;
+                int row = feature * hidden.length;
+                for (int j = 0; j < hidden.length; j++) {
+                    hidden[j] += l0Weights[row + j];
+                }
+            }
+
+            for (int i = 0; i < hidden.length; i++) {
+                hidden[i] = Math.clamp(hidden[i], 0, scale);
+            }
+            return hidden;
+        }
+
+        private int output(int[] hidden, int outputId) {
+            int sum = l1Bias[outputId];
+            int row = outputId * hidden.length;
+            for (int i = 0; i < hidden.length; i++) {
+                sum += hidden[i] * l1Weights[row + i];
+            }
+            return sum;
+        }
+
+        private static NetworkWeights loadUnchecked(Path path, int inputSize, int hiddenSize, int outputSize) {
             try {
                 return load(path, inputSize, hiddenSize, outputSize);
             } catch (IOException e) {
