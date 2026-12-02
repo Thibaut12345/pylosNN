@@ -1,5 +1,6 @@
 package be.kuleuven.pylos.main;
 
+import be.kuleuven.pylos.StudentPlayerMCTS;
 import be.kuleuven.pylos.battle.Battle;
 import be.kuleuven.pylos.battle.BattleMT;
 import be.kuleuven.pylos.battle.BattleResult;
@@ -17,7 +18,6 @@ import be.kuleuven.pylos.player.codes.PylosPlayerMiniMax;
 import be.kuleuven.pylos.sprt.SPRT;
 import be.kuleuven.pylos.tournament.Tournament;
 import be.kuleuven.pylos.tournament.TournamentConfig;
-
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -38,10 +38,12 @@ public class PylosMain {
     }
 
     public static void startSPRT() {
-        PylosPlayerType newPlayer = new PylosPlayerType("Minimax4") {
+        var value = new StudentPlayerMCTS.ValueNetwork();
+        var policy = new StudentPlayerMCTS.PolicyNetwork();
+        PylosPlayerType newPlayer = new PylosPlayerType("MCTS - Value + Policy") {
             @Override
             public PylosPlayer create() {
-                return new PylosPlayerMiniMax(4);
+                return new StudentPlayerMCTS(value, policy, 1.0, new StudentPlayerMCTS.TimeManager(2000));
             }
         };
 

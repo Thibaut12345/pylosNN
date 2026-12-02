@@ -33,10 +33,5 @@
             <artifactId>pylos-core</artifactId>
             <version>${project.version}</version>
         </dependency>
-        <dependency>
-            <groupId>be.kuleuven</groupId>
-            <artifactId>pylos-student</artifactId>
-            <version>${project.version}</version>
-        </dependency>
     </dependencies>
 </project>
